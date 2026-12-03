@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'analyzer.dart';
 import 'models.dart';
 import 'scalp_analyzer.dart';
+import 'trend_strategy.dart';
 
 class BinanceApi {
   /// The second host is Binance's official public market-data mirror,
@@ -75,6 +76,17 @@ class BinanceApi {
     };
   }
 
+  /// Current best ask (the price you would buy at right now) per symbol.
+  Future<Map<String, double>> asks(List<String> symbols) async {
+    if (symbols.isEmpty) return {};
+    final data = await _get('/api/v3/ticker/bookTicker', {'symbols': jsonEncode(symbols)})
+        as List<dynamic>;
+    return {
+      for (final e in data.cast<Map<String, dynamic>>())
+        e['symbol'] as String: double.parse(e['askPrice'] as String),
+    };
+  }
+
   Future<OrderBook> depth(String symbol, {int limit = 50}) async {
     final data = await _get('/api/v3/depth', {'symbol': symbol, 'limit': '$limit'});
     return OrderBook.fromJson(data as Map<String, dynamic>);
@@ -90,6 +102,44 @@ const _excludedBases = {
 };
 // Any other stablecoin is caught by Ticker.looksPegged / isPegged().
 
+/// The [topN] most-traded USDT pairs (no stablecoins / wrapped / leveraged
+/// tokens), always including BTC.
+List<Ticker> _universe(List<Ticker> tickers, int topN, double minQuoteVolume) {
+  final universe = tickers.where((t) {
+    if (!t.symbol.endsWith('USDT')) return false;
+    final base = t.symbol.substring(0, t.symbol.length - 4);
+    if (base.isEmpty || _excludedBases.contains(base)) return false;
+    if (base.endsWith('DOWN') || base.endsWith('BULL') || base.endsWith('BEAR')) return false;
+    if (t.looksPegged) return false;
+    return t.quoteVolume >= minQuoteVolume && t.trades > 0 && t.lastPrice > 0;
+  }).toList()
+    ..sort((a, b) => b.quoteVolume.compareTo(a.quoteVolume));
+  final selected = universe.take(topN).toList();
+  if (!selected.any((t) => t.symbol == 'BTCUSDT')) {
+    final btc = tickers.where((t) => t.symbol == 'BTCUSDT');
+    if (btc.isNotEmpty) selected.insert(0, btc.first);
+  }
+  return selected;
+}
+
+/// Runs [task] over [items] with 6 parallel workers (well under Binance limits).
+Future<int> _pool<T>(List<T> items, Future<void> Function(T) task) async {
+  var next = 0, failed = 0;
+  Future<void> worker() async {
+    while (next < items.length) {
+      final t = items[next++];
+      try {
+        await task(t);
+      } catch (_) {
+        failed++;
+      }
+    }
+  }
+
+  await Future.wait(List.generate(6, (_) => worker()));
+  return failed;
+}
+
 class MarketScanner {
   final BinanceApi api;
   MarketScanner([BinanceApi? api]) : api = api ?? BinanceApi();
@@ -103,21 +153,7 @@ class MarketScanner {
     void Function(int done, int total)? onProgress,
   }) async {
     final tickers = await api.tickers24h();
-    final universe = tickers.where((t) {
-      if (!t.symbol.endsWith('USDT')) return false;
-      final base = t.symbol.substring(0, t.symbol.length - 4);
-      if (base.isEmpty || _excludedBases.contains(base)) return false;
-      if (base.endsWith('DOWN') || base.endsWith('BULL') || base.endsWith('BEAR')) return false;
-      if (t.looksPegged) return false;
-      return t.quoteVolume >= minQuoteVolume && t.trades > 0 && t.lastPrice > 0;
-    }).toList()
-      ..sort((a, b) => b.quoteVolume.compareTo(a.quoteVolume));
-
-    final selected = universe.take(topN).toList();
-    if (!selected.any((t) => t.symbol == 'BTCUSDT')) {
-      final btc = tickers.where((t) => t.symbol == 'BTCUSDT');
-      if (btc.isNotEmpty) selected.insert(0, btc.first);
-    }
+    final selected = _universe(tickers, topN, minQuoteVolume);
 
     // Market regime from BTC, on the timeframe that matters for this mode.
     final List<Candle> btcCandles;
@@ -177,5 +213,21 @@ class MarketScanner {
     await Future.wait(List.generate(6, (_) => worker()));
     coins.sort((a, b) => b.score.compareTo(a.score));
     return ScanResult(mode, coins, regime, DateTime.now(), failed);
+  }
+
+  /// Trend strategy scan: BTC's 1h trend first; only if BTC is in an uptrend,
+  /// look for fresh 4h breakouts among the [topN] coins.
+  Future<TrendScan> scanTrend({int topN = 50, double minQuoteVolume = 5e6}) async {
+    final now = DateTime.now();
+    final btcUp = btcUptrend(await api.klines('BTCUSDT', '1h', limit: 260), now);
+    if (!btcUp) return TrendScan(false, const [], 0, 0, now);
+    final selected = _universe(await api.tickers24h(), topN, minQuoteVolume);
+    final signals = <TrendSignal>[];
+    final failed = await _pool<Ticker>(selected, (t) async {
+      final s = analyzeTrend(ticker: t, h4: await api.klines(t.symbol, '4h', limit: 260), now: now);
+      if (s != null && s.freshAt(now)) signals.add(s);
+    });
+    signals.sort((a, b) => b.volumeRatio.compareTo(a.volumeRatio));
+    return TrendScan(true, signals, selected.length, failed, now);
   }
 }

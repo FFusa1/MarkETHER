@@ -17,6 +17,7 @@ class BotScreen extends StatelessWidget {
           padding: const EdgeInsets.only(bottom: 32),
           children: [
             _StatusCard(bot: bot),
+            const _BacktestCard(),
             _SummaryRow(bot: bot),
             _OpenPositions(bot: bot),
             _StatsCard(bot: bot),
@@ -146,16 +147,32 @@ class _StatusCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           Text(
-            bot.running
-                ? 'Scans the top ${bot.settings.topN} coins every minute and buys '
-                    '${bot.settings.enterOnLong ? 'LONG and LONG NOW' : 'only LONG NOW'} signals'
-                    '${bot.settings.patternTrades ? ', plus bullish chart patterns' : ''}. '
+            !bot.running
+                ? 'Press Start to begin a paper session.'
+                : (isTrend(bot.settings)
+                        ? 'Trend strategy: every 5 minutes checks the top ${bot.settings.topN} coins for '
+                            'a 4-hour breakout on strong volume, only while BTC is in an uptrend. '
+                            'Holds for hours or days with a trailing stop. '
+                        : 'Scalp strategy: scans the top ${bot.settings.topN} coins every minute and buys '
+                            '${bot.settings.enterOnLong ? 'LONG and LONG NOW' : 'only LONG NOW'} signals'
+                            '${bot.settings.patternTrades ? ', plus bullish chart patterns' : ''}. ') +
                     'Checks open trades every 15 seconds. On Android it keeps running in the '
                     'background (you will see a notification) until you press Stop or swipe the app '
-                    'away. In a browser it runs while this tab is open.'
-                : 'Press Start to begin a paper session.',
+                    'away. In a browser it runs while this tab is open.',
             style: const TextStyle(color: Colors.white70, fontSize: 13),
           ),
+          if (bot.running && isTrend(bot.settings) && bot.lastTrend != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              bot.lastTrend!.btcUp
+                  ? 'BTC is in an uptrend: looking for breakouts '
+                      '(${bot.lastTrend!.signals.length} fresh now).'
+                  : 'BTC is not in an uptrend: the bot waits in cash. This is on purpose: in the '
+                      'backtest, buying while BTC fell lost money.',
+              style: TextStyle(
+                  fontSize: 13, color: bot.lastTrend!.btcUp ? upColor : const Color(0xFFFFB300)),
+            ),
+          ],
           if (bot.lastEvent != null) ...[
             const SizedBox(height: 8),
             Text(bot.lastEvent!, style: const TextStyle(fontSize: 13)),
@@ -172,6 +189,10 @@ class _StatusCard extends StatelessWidget {
     );
   }
 }
+
+String _held(Duration d) => d.inHours >= 24
+    ? '${d.inDays}d ${d.inHours % 24}h'
+    : (d.inMinutes >= 60 ? '${d.inHours}h ${d.inMinutes % 60}m' : '${d.inMinutes} min');
 
 String _usd(double v) => '${v >= 0 ? '+' : '−'}\$${v.abs().toStringAsFixed(2)}';
 
@@ -222,8 +243,11 @@ class _OpenPositions extends StatelessWidget {
       children: [
         if (bot.open.isEmpty)
           Text(
-              'No open trades. The bot buys when a coin reaches '
-              '${bot.settings.enterOnLong ? 'LONG or LONG NOW' : 'LONG NOW'}.',
+              isTrend(bot.settings)
+                  ? 'No open trades. The bot buys a coin breaking out on the 4-hour chart while '
+                      'BTC is in an uptrend.'
+                  : 'No open trades. The bot buys when a coin reaches '
+                      '${bot.settings.enterOnLong ? 'LONG or LONG NOW' : 'LONG NOW'}.',
               style: const TextStyle(color: Colors.white54)),
         for (final p in bot.open)
           Padding(
@@ -231,14 +255,19 @@ class _OpenPositions extends StatelessWidget {
             child: Row(children: [
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text('${p.base}  ·  ${p.entry.isEmpty ? 'score' : p.entry} ${p.score}',
+                  Text(
+                      p.entry == 'Trend'
+                          ? '${p.base}  ·  Trend'
+                          : '${p.base}  ·  ${p.entry.isEmpty ? 'score' : p.entry} ${p.score}',
                       style: const TextStyle(fontWeight: FontWeight.w600)),
                   if (p.patterns.isNotEmpty)
                     Text(p.patterns.join(', '),
                         style: const TextStyle(color: Color(0xFF80CBC4), fontSize: 12)),
                   Text(
-                    'In ${fmtPrice(p.entryPrice)} · stop ${fmtPrice(p.stop)} · target ${fmtPrice(p.target)}\n'
-                    '\$${p.size.toStringAsFixed(2)} · ${DateTime.now().difference(p.entryTime).inMinutes} min',
+                    'In ${fmtPrice(p.entryPrice)} · '
+                    '${p.trail > 0 ? 'trailing stop' : 'stop'} ${fmtPrice(p.stop)}'
+                    '${p.target > 0 ? ' · target ${fmtPrice(p.target)}' : ''}\n'
+                    '\$${p.size.toStringAsFixed(2)} · ${_held(DateTime.now().difference(p.entryTime))}',
                     style: const TextStyle(color: Colors.white54, fontSize: 12),
                   ),
                 ]),
@@ -299,7 +328,12 @@ class _TierCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final byEntry = statsByEntry(bot.trades);
     final tiers = statsByTier(bot.trades);
+    final names = byEntry.isEmpty
+        ? (isTrend(bot.settings) ? const ['Trend'] : const ['LONG NOW', 'LONG', 'Pattern'])
+        : byEntry.keys.toList();
+    final cols = [for (final n in names) byEntry[n] ?? BotStats.of(const [])];
     Widget cell(String text, {Color? color, bool bold = false, TextAlign align = TextAlign.end}) =>
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
@@ -311,7 +345,6 @@ class _TierCard extends StatelessWidget {
                   fontSize: 13)),
         );
     String pct(double v, bool hasAny) => hasAny ? fmtPct(v) : '—';
-    final cols = [tiers.longNow, tiers.long, tiers.pattern];
     TableRow row(String label, String Function(BotStats) f, [Color? Function(BotStats)? c]) =>
         TableRow(children: [
           cell(label, align: TextAlign.start),
@@ -346,18 +379,14 @@ class _TierCard extends StatelessWidget {
 
     return _Section(title: 'Results by entry signal', children: [
       Table(
-        columnWidths: const {
-          0: FlexColumnWidth(1.25),
-          1: FlexColumnWidth(),
-          2: FlexColumnWidth(),
-          3: FlexColumnWidth()
+        columnWidths: {
+          0: const FlexColumnWidth(1.25),
+          for (var i = 1; i <= cols.length; i++) i: const FlexColumnWidth(),
         },
         children: [
           TableRow(children: [
             cell('', align: TextAlign.start),
-            cell('LONG NOW', bold: true),
-            cell('LONG', bold: true),
-            cell('Pattern', bold: true),
+            for (final n in names) cell(n, bold: true),
           ]),
           row('Trades', (s) => '${s.trades}'),
           row('Win rate', (s) => s.trades == 0 ? '—' : '${s.winRate.toStringAsFixed(0)}%'),
@@ -368,10 +397,56 @@ class _TierCard extends StatelessWidget {
         ],
       ),
       const SizedBox(height: 8),
-      Text(verdict(), style: const TextStyle(color: Colors.white54, fontSize: 12)),
-      const SizedBox(height: 4),
-      const Text('Pattern = bought only because of a bullish chart pattern.',
-          style: TextStyle(color: Colors.white38, fontSize: 11)),
+      if (!isTrend(bot.settings) || tiers.longNow.trades + tiers.long.trades > 0)
+        Text(verdict(), style: const TextStyle(color: Colors.white54, fontSize: 12)),
+      if (isTrend(bot.settings))
+        Text(
+          'Trend wins only about 1 in 3 trades in the backtest: many small losses, a few big '
+          'winners. Judge it after 50+ trades, not after a few.',
+          style: const TextStyle(color: Colors.white54, fontSize: 12),
+        ),
+    ]);
+  }
+}
+
+class _BacktestCard extends StatelessWidget {
+  const _BacktestCard();
+
+  @override
+  Widget build(BuildContext context) {
+    Widget row(String name, String avg, String win, Color color) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Row(children: [
+            Expanded(child: Text(name, style: const TextStyle(fontSize: 13))),
+            SizedBox(width: 64, child: Text(win, textAlign: TextAlign.end, style: const TextStyle(fontSize: 13))),
+            SizedBox(
+                width: 72,
+                child: Text(avg,
+                    textAlign: TextAlign.end,
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: color))),
+          ]),
+        );
+    return _Section(title: 'Backtest: 6 months, 30 coins, fees included', children: [
+      Row(children: const [
+        Expanded(child: Text('Strategy', style: TextStyle(color: Colors.white54, fontSize: 12))),
+        SizedBox(
+            width: 64,
+            child: Text('Wins', textAlign: TextAlign.end, style: TextStyle(color: Colors.white54, fontSize: 12))),
+        SizedBox(
+            width: 72,
+            child: Text('Per trade',
+                textAlign: TextAlign.end, style: TextStyle(color: Colors.white54, fontSize: 12))),
+      ]),
+      row('Trend 4h breakout', '+1.1%', '35%', upColor),
+      row('Scalp 5m (old default)', '−0.24%', '27%', downColor),
+      row('Dip-buy 15m (RSI2)', '−0.20%', '38%', downColor),
+      const SizedBox(height: 8),
+      const Text(
+        'Trend made money overall, but most of it in one strong month; it lost a little in the '
+        'others and stayed out while BTC fell. Past results do not guarantee future ones: paper '
+        'trade it first.',
+        style: TextStyle(color: Colors.white54, fontSize: 12),
+      ),
     ]);
   }
 }
@@ -512,6 +587,10 @@ class _SettingsCard extends StatelessWidget {
         value: s.autoStart,
         onChanged: (v) => bot.updateSettings((x) => x.autoStart = v),
       ),
+      pick<String>('Strategy', s.strategy, const ['trend', 'scalp'],
+          (v) => v == 'trend' ? 'Trend 4h (tested best)' : 'Scalp 5m (tested: loses)',
+          (v) => s.strategy = v),
+      if (!isTrend(s)) ...[
       pick<bool>('Enter on', s.enterOnLong, [false, true],
           (v) => v ? 'LONG and above' : 'LONG NOW only', (v) => s.enterOnLong = v),
       SwitchListTile(
@@ -530,13 +609,15 @@ class _SettingsCard extends StatelessWidget {
         value: s.skipLosingPatterns,
         onChanged: (v) => bot.updateSettings((x) => x.skipLosingPatterns = v),
       ),
+      ],
       pick<double>('Trade size', s.tradeSize, sizes, (v) => '\$${v.toStringAsFixed(0)}',
           (v) => s.tradeSize = v),
       pick<int>('Max open trades', s.maxOpen, [1, 2, 3, 5], (v) => '$v', (v) => s.maxOpen = v),
       pick<double>('Daily loss limit', s.dailyLossLimit, limits, (v) => '\$${v.toStringAsFixed(0)}',
           (v) => s.dailyLossLimit = v),
-      pick<int>('Close trade after', s.timeLimitMin, [30, 60, 120], (v) => '$v min',
-          (v) => s.timeLimitMin = v),
+      if (!isTrend(s))
+        pick<int>('Close trade after', s.timeLimitMin, [30, 60, 120], (v) => '$v min',
+            (v) => s.timeLimitMin = v),
       pick<int>('Coins to scan', s.topN, [30, 50, 80, 120], (v) => 'top $v', (v) => s.topN = v),
     ]);
   }
@@ -563,8 +644,8 @@ class _Journal extends StatelessWidget {
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text('${t.base} · ${t.reason}', style: const TextStyle(fontSize: 13)),
                 Text(
-                  '${_hm(t.entryTime)} → ${_hm(t.exitTime)} · ${t.duration.inMinutes} min · '
-                  '${t.tier} ${t.score}',
+                  '${_hm(t.entryTime)} → ${_hm(t.exitTime)} · ${_held(t.duration)} · '
+                  '${t.tier == 'Trend' ? 'Trend' : '${t.tier} ${t.score}'}',
                   style: const TextStyle(color: Colors.white38, fontSize: 11),
                 ),
                 if (t.patterns.isNotEmpty)

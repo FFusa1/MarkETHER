@@ -14,9 +14,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../binance_api.dart';
 import '../models.dart';
+import '../trend_strategy.dart';
 
 /// Binance spot fee per side (0.1%), paid on entry and on exit.
 const feePerSidePct = 0.1;
+
+bool isTrend(BotSettings s) => s.strategy == 'trend';
 
 class BotSettings {
   double tradeSize;
@@ -37,7 +40,11 @@ class BotSettings {
   /// Skip coins showing a pattern that lost money over 20+ trades.
   bool skipLosingPatterns;
 
+  /// 'trend' (4h breakout, the backtest winner) or 'scalp' (5m, loses in tests).
+  String strategy;
+
   BotSettings({
+    this.strategy = 'trend',
     this.enterOnLong = true,
     this.patternTrades = true,
     this.skipLosingPatterns = true,
@@ -58,6 +65,7 @@ class BotSettings {
         'cooldownMin': cooldownMin,
         'topN': topN,
         'autoStart': autoStart,
+        'strategy': strategy,
         'enterOnLong': enterOnLong,
         'patternTrades': patternTrades,
         'skipLosingPatterns': skipLosingPatterns,
@@ -71,6 +79,7 @@ class BotSettings {
         cooldownMin: (j['cooldownMin'] as num?)?.toInt() ?? 15,
         topN: (j['topN'] as num?)?.toInt() ?? 50,
         autoStart: j['autoStart'] as bool? ?? false,
+        strategy: j['strategy'] == 'scalp' ? 'scalp' : 'trend',
         enterOnLong: j['enterOnLong'] as bool? ?? true,
         patternTrades: j['patternTrades'] as bool? ?? true,
         skipLosingPatterns: j['skipLosingPatterns'] as bool? ?? true,
@@ -83,8 +92,20 @@ class Position {
   final DateTime entryTime;
   final double entryPrice;
   final double qty;
-  final double stop;
+  /// Moves up with a trailing stop (trend trades).
+  double stop;
+
+  /// 0 = no fixed target (trend trades ride the trend).
   final double target;
+
+  /// Trailing distance in price; 0 = fixed stop.
+  final double trail;
+
+  /// Highest price seen since entry (for the trailing stop).
+  double highest;
+
+  /// Own holding limit in minutes; 0 = the bot's "Close trade after" setting.
+  final int maxHoldMin;
   final int score;
 
   /// Strength 0–100 of each score category at entry (for learning).
@@ -112,7 +133,10 @@ class Position {
     this.entry = '',
     required this.lastChecked,
     this.lastBid,
-  });
+    this.trail = 0,
+    double? highest,
+    this.maxHoldMin = 0,
+  }) : highest = highest ?? entryPrice;
 
   double get size => entryPrice * qty;
 
@@ -133,6 +157,9 @@ class Position {
         'entry': entry,
         'lastChecked': lastChecked.millisecondsSinceEpoch,
         'lastBid': lastBid,
+        'trail': trail,
+        'highest': highest,
+        'maxHoldMin': maxHoldMin,
       };
 
   factory Position.fromJson(Map<String, dynamic> j) => Position(
@@ -150,6 +177,9 @@ class Position {
         entry: j['entry'] as String? ?? '',
         lastChecked: DateTime.fromMillisecondsSinceEpoch((j['lastChecked'] as num).toInt()),
         lastBid: (j['lastBid'] as num?)?.toDouble(),
+        trail: (j['trail'] as num?)?.toDouble() ?? 0,
+        highest: (j['highest'] as num?)?.toDouble(),
+        maxHoldMin: (j['maxHoldMin'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -272,6 +302,14 @@ const patternMinScore = 50;
       pattern: BotStats.of(trades.where((t) => t.tier == 'Pattern').toList()),
     );
 
+/// Results per entry type ('Trend', 'LONG NOW', 'LONG', 'Pattern'), in that
+/// order, only for types that have trades.
+Map<String, BotStats> statsByEntry(List<Trade> trades) => {
+      for (final tier in const ['Trend', 'LONG NOW', 'LONG', 'Pattern'])
+        if (trades.any((t) => t.tier == tier))
+          tier: BotStats.of(trades.where((t) => t.tier == tier).toList()),
+    };
+
 /// A pattern needs this many trades before its result counts.
 const patternMinTrades = 20;
 
@@ -318,12 +356,30 @@ String? entryReason({
 /// Exit decision for a live price check, or null to keep holding.
 /// Stops fill at the current bid (market sell); targets fill at the target
 /// (resting limit sell).
+///
+/// Trend trades have no target; after each check their stop trails
+/// [Position.trail] below the highest price seen (it only moves up).
 ({double price, String reason})? exitOnPrice(
     Position p, double bid, DateTime now, Duration timeLimit) {
-  if (bid <= p.stop) return (price: bid, reason: 'Stop');
-  if (bid >= p.target) return (price: p.target, reason: 'Target');
-  if (now.difference(p.entryTime) >= timeLimit) return (price: bid, reason: 'Time limit');
+  if (bid <= p.stop) return (price: bid, reason: _stopName(p));
+  if (p.target > 0 && bid >= p.target) return (price: p.target, reason: 'Target');
+  if (now.difference(p.entryTime) >= _holdLimit(p, timeLimit)) {
+    return (price: bid, reason: 'Time limit');
+  }
+  _trailTo(p, bid);
   return null;
+}
+
+Duration _holdLimit(Position p, Duration setting) =>
+    p.maxHoldMin > 0 ? Duration(minutes: p.maxHoldMin) : setting;
+
+String _stopName(Position p) => p.trail > 0 && p.stop > p.entryPrice ? 'Trailing stop' : 'Stop';
+
+void _trailTo(Position p, double high) {
+  if (p.trail <= 0) return;
+  if (high > p.highest) p.highest = high;
+  final s = p.highest - p.trail;
+  if (s > p.stop) p.stop = s;
 }
 
 /// Replays 1-minute candles missed while the app was closed. If a candle
@@ -332,11 +388,18 @@ String? entryReason({
     Position p, List<Candle> m1, DateTime deadline) {
   for (final k in m1) {
     if (k.openTime.isBefore(p.lastChecked.subtract(const Duration(minutes: 1)))) continue;
-    if (k.low <= p.stop) return (price: p.stop, time: k.openTime, reason: 'Stop (app closed)');
-    if (k.high >= p.target) return (price: p.target, time: k.openTime, reason: 'Target (app closed)');
+    if (k.low <= p.stop) {
+      // A gap below the stop fills at the open, not at the stop.
+      final price = math.min(p.stop, k.open);
+      return (price: price, time: k.openTime, reason: '${_stopName(p)} (app closed)');
+    }
+    if (p.target > 0 && k.high >= p.target) {
+      return (price: p.target, time: k.openTime, reason: 'Target (app closed)');
+    }
     if (!k.openTime.isBefore(deadline)) {
       return (price: k.open, time: k.openTime, reason: 'Time limit (app closed)');
     }
+    _trailTo(p, k.high);
   }
   return null;
 }
@@ -458,13 +521,18 @@ class PaperBot extends ChangeNotifier {
   String get statusText {
     final pnl = todayPnl;
     final sign = pnl >= 0 ? '+' : '−';
-    return 'Paper · ${open.length} open · today $sign\$${pnl.abs().toStringAsFixed(2)}';
+    return 'Paper · ${isTrend(settings) ? 'Trend' : 'Scalp'} · ${open.length} open · '
+        'today $sign\$${pnl.abs().toStringAsFixed(2)}';
   }
 
   bool running = false;
   bool busy = false;
   DateTime? lastScan;
   ScanResult? lastResult;
+
+  /// Last trend scan (trend strategy only).
+  TrendScan? lastTrend;
+  static const trendScanEvery = Duration(minutes: 5);
   String? lastError;
   String? lastEvent;
   Timer? _scanTimer;
@@ -610,10 +678,21 @@ class PaperBot extends ChangeNotifier {
     final limit = Duration(minutes: settings.timeLimitMin);
     for (final p in [...open]) {
       if (now.difference(p.lastChecked) < const Duration(minutes: 2)) continue;
-      final deadline = p.entryTime.add(limit);
+      final deadline = p.entryTime.add(_holdLimit(p, limit));
       final end = now.isBefore(deadline) ? now : deadline.add(const Duration(minutes: 1));
       try {
-        final m1 = await api.klinesRange(p.symbol, '1m', p.lastChecked, end);
+        // 1m candles for short gaps; 15m for long ones (trend trades last days).
+        final long = end.difference(p.lastChecked) > const Duration(hours: 12);
+        final step = long ? const Duration(minutes: 15) : const Duration(minutes: 1);
+        final m1 = <Candle>[];
+        var from = p.lastChecked;
+        while (from.isBefore(end)) {
+          final page = await api.klinesRange(p.symbol, long ? '15m' : '1m', from, end);
+          if (page.isEmpty) break;
+          m1.addAll(page);
+          from = page.last.openTime.add(step);
+          if (page.length < 1000) break;
+        }
         final exit = replayExit(p, m1, deadline);
         if (exit != null) {
           _close(p, exit.price, exit.reason, exit.time);
@@ -635,10 +714,21 @@ class PaperBot extends ChangeNotifier {
     try {
       await _watch();
       if (state == BotState.running && open.length < settings.maxOpen) {
-        final r = await scanner.scan(mode: TradeMode.scalp, topN: settings.topN);
-        lastResult = r;
-        lastScan = DateTime.now();
-        _enter(r);
+        if (isTrend(settings)) {
+          final due = lastTrend == null ||
+              DateTime.now().difference(lastTrend!.time) >= trendScanEvery;
+          if (due) {
+            final r = await scanner.scanTrend(topN: settings.topN);
+            lastTrend = r;
+            lastScan = r.time;
+            await _enterTrend(r);
+          }
+        } else {
+          final r = await scanner.scan(mode: TradeMode.scalp, topN: settings.topN);
+          lastResult = r;
+          lastScan = DateTime.now();
+          _enter(r);
+        }
       }
       lastError = null;
     } catch (e) {
@@ -713,6 +803,43 @@ class PaperBot extends ChangeNotifier {
       ));
       final pats = c.patterns.isEmpty ? '' : ' · ${c.patterns.map((p) => p.name).join(', ')}';
       lastEvent = 'Bought ${c.base} at ${c.entry} ($why, score ${c.score})$pats';
+    }
+  }
+
+  Future<void> _enterTrend(TrendScan r) async {
+    final now = DateTime.now();
+    final picks = r.signals.where((s) {
+      if (open.any((p) => p.symbol == s.symbol)) return false;
+      final cd = _cooldown[s.symbol];
+      return cd == null || !now.isBefore(cd);
+    }).take(settings.maxOpen - open.length).toList();
+    if (picks.isEmpty) return;
+    final asks = await api.asks(picks.map((s) => s.symbol).toList());
+    for (final s in picks) {
+      if (open.length >= settings.maxOpen || state != BotState.running) break;
+      final ask = asks[s.symbol];
+      if (ask == null || ask <= 0 || ask > s.maxEntry) continue; // already ran away
+      final entry = ask;
+      final stop = entry - s.stopDistance;
+      if (stop <= 0) continue;
+      open.add(Position(
+        symbol: s.symbol,
+        base: s.base,
+        entryTime: now,
+        entryPrice: entry,
+        qty: settings.tradeSize / entry,
+        stop: stop,
+        target: 0,
+        score: 0,
+        features: const {},
+        patterns: s.patterns.map((p) => p.name).toList(),
+        entry: 'Trend',
+        lastChecked: now,
+        lastBid: entry,
+        trail: s.trailDistance,
+        maxHoldMin: trendMaxHold.inMinutes,
+      ));
+      lastEvent = 'Bought ${s.base} at $entry (4h breakout, ${s.volumeRatio.toStringAsFixed(1)}x volume)';
     }
   }
 
