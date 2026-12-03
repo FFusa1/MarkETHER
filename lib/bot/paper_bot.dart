@@ -14,12 +14,23 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../binance_api.dart';
 import '../models.dart';
+import '../learning.dart';
 import '../trend_strategy.dart';
 
 /// Binance spot fee per side (0.1%), paid on entry and on exit.
 const feePerSidePct = 0.1;
 
 bool isTrend(BotSettings s) => s.strategy == 'trend';
+bool isLearn(BotSettings s) => s.strategy == 'learn';
+bool isScalp(BotSettings s) => s.strategy == 'scalp';
+
+/// In learning mode the bot holds more paper trades at once to learn faster.
+int maxOpenOf(BotSettings s) => isLearn(s) ? math.max(s.maxOpen, learnMaxOpen) : s.maxOpen;
+const learnMaxOpen = 10;
+
+/// After the model is ready, this share of rejected setups is still traded
+/// on paper so the bot keeps checking whether it was right to skip them.
+const learnExplore = 0.2;
 
 class BotSettings {
   double tradeSize;
@@ -40,7 +51,7 @@ class BotSettings {
   /// Skip coins showing a pattern that lost money over 20+ trades.
   bool skipLosingPatterns;
 
-  /// 'trend' (4h breakout, the backtest winner) or 'scalp' (5m, loses in tests).
+  /// 'trend' (4h breakout), 'learn' (self-learning) or 'scalp' (5m, loses in tests).
   String strategy;
 
   BotSettings({
@@ -79,7 +90,7 @@ class BotSettings {
         cooldownMin: (j['cooldownMin'] as num?)?.toInt() ?? 15,
         topN: (j['topN'] as num?)?.toInt() ?? 50,
         autoStart: j['autoStart'] as bool? ?? false,
-        strategy: j['strategy'] == 'scalp' ? 'scalp' : 'trend',
+        strategy: const ['scalp', 'learn'].contains(j['strategy']) ? j['strategy'] as String : 'trend',
         enterOnLong: j['enterOnLong'] as bool? ?? true,
         patternTrades: j['patternTrades'] as bool? ?? true,
         skipLosingPatterns: j['skipLosingPatterns'] as bool? ?? true,
@@ -116,6 +127,16 @@ class Position {
 
   /// Why it was bought: 'LONG NOW', 'LONG' or 'Pattern'.
   final String entry;
+
+  /// Learning mode: market snapshot at entry (see featureNames).
+  final List<double> snapshot;
+
+  /// Learning mode: 'learning' (model not ready), 'approved' or 'explore'
+  /// (rejected by the model, taken anyway to keep checking).
+  final String learn;
+
+  /// Model's win chance at entry (0..1), -1 = model not ready.
+  final double chance;
   DateTime lastChecked;
   double? lastBid;
 
@@ -136,6 +157,9 @@ class Position {
     this.trail = 0,
     double? highest,
     this.maxHoldMin = 0,
+    this.snapshot = const [],
+    this.learn = '',
+    this.chance = -1,
   }) : highest = highest ?? entryPrice;
 
   double get size => entryPrice * qty;
@@ -160,6 +184,9 @@ class Position {
         'trail': trail,
         'highest': highest,
         'maxHoldMin': maxHoldMin,
+        if (snapshot.isNotEmpty) 'snapshot': snapshot,
+        if (learn.isNotEmpty) 'learn': learn,
+        if (chance >= 0) 'chance': chance,
       };
 
   factory Position.fromJson(Map<String, dynamic> j) => Position(
@@ -180,6 +207,9 @@ class Position {
         trail: (j['trail'] as num?)?.toDouble() ?? 0,
         highest: (j['highest'] as num?)?.toDouble(),
         maxHoldMin: (j['maxHoldMin'] as num?)?.toInt() ?? 0,
+        snapshot: _doubles(j['snapshot']),
+        learn: j['learn'] as String? ?? '',
+        chance: (j['chance'] as num?)?.toDouble() ?? -1,
       );
 }
 
@@ -198,6 +228,9 @@ class Trade {
 
   /// Why it was bought: 'LONG NOW', 'LONG' or 'Pattern' ('' = older trade).
   final String entry;
+  final List<double> snapshot;
+  final String learn;
+  final double chance;
 
   const Trade({
     required this.symbol,
@@ -212,6 +245,9 @@ class Trade {
     required this.features,
     this.patterns = const [],
     this.entry = '',
+    this.snapshot = const [],
+    this.learn = '',
+    this.chance = -1,
   });
 
   double get netPct => (exitPrice / entryPrice - 1) * 100 - 2 * feePerSidePct;
@@ -232,6 +268,9 @@ class Trade {
         'features': features,
         'patterns': patterns,
         'entry': entry,
+        if (snapshot.isNotEmpty) 'snapshot': snapshot,
+        if (learn.isNotEmpty) 'learn': learn,
+        if (chance >= 0) 'chance': chance,
       };
 
   factory Trade.fromJson(Map<String, dynamic> j) => Trade(
@@ -248,6 +287,9 @@ class Trade {
             .map((k, v) => MapEntry(k, (v as num).toInt())),
         patterns: _strings(j['patterns']),
         entry: j['entry'] as String? ?? '',
+        snapshot: _doubles(j['snapshot']),
+        learn: j['learn'] as String? ?? '',
+        chance: (j['chance'] as num?)?.toDouble() ?? -1,
       );
 
   /// Entry level, also for trades saved before it was recorded.
@@ -255,6 +297,9 @@ class Trade {
       ? entry
       : (score >= longNowMinScore ? 'LONG NOW' : (score >= longMinScore ? 'LONG' : 'Pattern'));
 }
+
+List<double> _doubles(dynamic v) =>
+    v is List ? v.map((e) => (e as num).toDouble()).toList() : const [];
 
 List<String> _strings(dynamic v) =>
     v is List ? v.map((e) => e.toString()).toList() : const [];
@@ -305,7 +350,7 @@ const patternMinScore = 50;
 /// Results per entry type ('Trend', 'LONG NOW', 'LONG', 'Pattern'), in that
 /// order, only for types that have trades.
 Map<String, BotStats> statsByEntry(List<Trade> trades) => {
-      for (final tier in const ['Trend', 'LONG NOW', 'LONG', 'Pattern'])
+      for (final tier in ['Trend', 'LONG NOW', 'LONG', 'Pattern', ...setupNames.values])
         if (trades.any((t) => t.tier == tier))
           tier: BotStats.of(trades.where((t) => t.tier == tier).toList()),
     };
@@ -402,6 +447,35 @@ void _trailTo(Position p, double high) {
     _trailTo(p, k.high);
   }
   return null;
+}
+
+/// Closed trades the model can learn from (newest first).
+List<Trade> learnTrades(List<Trade> trades) =>
+    trades.where((t) => t.snapshot.length == featureNames.length).toList();
+
+/// The model trained on all closed learning trades, or null while there are
+/// fewer than [learnMinTrades].
+TradeModel? trainModel(List<Trade> trades) {
+  final l = learnTrades(trades);
+  if (l.length < learnMinTrades) return null;
+  return TradeModel.train([for (final t in l.reversed) t.snapshot], [for (final t in l.reversed) t.netPct]);
+}
+
+/// What the bot does with a learning setup: 'learning', 'approved',
+/// 'explore' or null (skip). [roll] is a random number 0..1.
+String? learnDecision(TradeModel? model, List<double> f, double roll) {
+  if (model == null) return 'learning';
+  if (model.approves(f)) return 'approved';
+  return roll < learnExplore ? 'explore' : null;
+}
+
+/// Results split by what the model said at entry.
+Map<String, BotStats> statsByLearn(List<Trade> trades) {
+  final l = learnTrades(trades);
+  return {
+    for (final k in const ['learning', 'approved', 'explore'])
+      if (l.any((t) => t.learn == k)) k: BotStats.of(l.where((t) => t.learn == k).toList()),
+  };
 }
 
 class BotStats {
@@ -521,7 +595,8 @@ class PaperBot extends ChangeNotifier {
   String get statusText {
     final pnl = todayPnl;
     final sign = pnl >= 0 ? '+' : '−';
-    return 'Paper · ${isTrend(settings) ? 'Trend' : 'Scalp'} · ${open.length} open · '
+    final mode = isLearn(settings) ? 'Learning' : (isTrend(settings) ? 'Trend' : 'Scalp');
+    return 'Paper · $mode · ${open.length} open · '
         'today $sign\$${pnl.abs().toStringAsFixed(2)}';
   }
 
@@ -533,6 +608,23 @@ class PaperBot extends ChangeNotifier {
   /// Last trend scan (trend strategy only).
   TrendScan? lastTrend;
   static const trendScanEvery = Duration(minutes: 5);
+
+  /// Last learning scan and the model (learning strategy only).
+  LearnScan? lastLearn;
+  TradeModel? _model;
+  int _modelOn = -1;
+  final _rnd = math.Random();
+  final Set<String> _seenSignals = {};
+
+  /// The current model, retrained when new learning trades have closed.
+  TradeModel? get model {
+    final n = learnTrades(trades).length;
+    if (n != _modelOn) {
+      _model = trainModel(trades);
+      _modelOn = n;
+    }
+    return _model;
+  }
   String? lastError;
   String? lastEvent;
   Timer? _scanTimer;
@@ -713,8 +805,17 @@ class PaperBot extends ChangeNotifier {
     notifyListeners();
     try {
       await _watch();
-      if (state == BotState.running && open.length < settings.maxOpen) {
-        if (isTrend(settings)) {
+      if (state == BotState.running && open.length < maxOpenOf(settings)) {
+        if (isLearn(settings)) {
+          final due = lastLearn == null ||
+              DateTime.now().difference(lastLearn!.time) >= trendScanEvery;
+          if (due) {
+            final r = await scanner.scanLearn(topN: settings.topN);
+            lastLearn = r;
+            lastScan = r.time;
+            await _enterLearn(r);
+          }
+        } else if (isTrend(settings)) {
           final due = lastTrend == null ||
               DateTime.now().difference(lastTrend!.time) >= trendScanEvery;
           if (due) {
@@ -843,6 +944,60 @@ class PaperBot extends ChangeNotifier {
     }
   }
 
+  Future<void> _enterLearn(LearnScan r) async {
+    final now = DateTime.now();
+    final m = model;
+    final picks = <(LearnSignal, String, double)>[];
+    for (final s in r.signals) {
+      if (_seenSignals.contains(s.key)) continue; // rejected or taken already
+      if (open.any((p) => p.symbol == s.symbol) || picks.any((x) => x.$1.symbol == s.symbol)) continue;
+      final cd = _cooldown[s.symbol];
+      if (cd != null && now.isBefore(cd)) continue;
+      final d = learnDecision(m, s.features, _rnd.nextDouble());
+      if (d == null) {
+        _seenSignals.add(s.key); // decide once per signal
+        continue;
+      }
+      picks.add((s, d, m?.winChance(s.features) ?? -1));
+    }
+    if (_seenSignals.length > 5000) _seenSignals.clear();
+    // Best chance first (approved before explore).
+    picks.sort((a, b) => b.$3.compareTo(a.$3));
+    final take = picks.take(maxOpenOf(settings) - open.length).toList();
+    if (take.isEmpty) return;
+    final asks = await api.asks(take.map((x) => x.$1.symbol).toList());
+    for (final (s, d, chance) in take) {
+      if (open.length >= maxOpenOf(settings) || state != BotState.running) break;
+      final ask = asks[s.symbol];
+      if (ask == null || ask <= 0 || ask > s.maxEntry) continue;
+      final stop = ask * (1 - s.stopFrac);
+      _seenSignals.add(s.key);
+      open.add(Position(
+        symbol: s.symbol,
+        base: s.base,
+        entryTime: now,
+        entryPrice: ask,
+        qty: settings.tradeSize / ask,
+        stop: stop,
+        target: s.targetFrac > 0 ? ask * (1 + s.targetFrac) : 0,
+        score: chance >= 0 ? (chance * 100).round() : 0,
+        features: const {},
+        entry: setupNames[s.setup] ?? s.setup,
+        lastChecked: now,
+        lastBid: ask,
+        trail: s.trailFrac * ask,
+        maxHoldMin: s.maxHold.inMinutes,
+        snapshot: s.features,
+        learn: d,
+        chance: chance,
+      ));
+      final why = d == 'learning'
+          ? 'learning'
+          : '${(chance * 100).round()}% win chance${d == 'explore' ? ', test of a skipped setup' : ''}';
+      lastEvent = 'Bought ${s.base} at $ask (${setupNames[s.setup]}, $why)';
+    }
+  }
+
   void _close(Position p, double price, String reason, DateTime time) {
     open.remove(p);
     final t = Trade(
@@ -858,6 +1013,9 @@ class PaperBot extends ChangeNotifier {
       features: p.features,
       patterns: p.patterns,
       entry: p.entry,
+      snapshot: p.snapshot,
+      learn: p.learn,
+      chance: p.chance,
     );
     trades.insert(0, t);
     _cooldown[p.symbol] = time.add(Duration(minutes: settings.cooldownMin));

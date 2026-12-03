@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'analyzer.dart';
 import 'models.dart';
 import 'scalp_analyzer.dart';
+import 'learning.dart';
 import 'trend_strategy.dart';
 
 class BinanceApi {
@@ -229,5 +230,21 @@ class MarketScanner {
     });
     signals.sort((a, b) => b.volumeRatio.compareTo(a.volumeRatio));
     return TrendScan(true, signals, selected.length, failed, now);
+  }
+
+  /// Learning mode: every setup on every coin, plus a market snapshot.
+  Future<LearnScan> scanLearn({int topN = 50, double minQuoteVolume = 5e6}) async {
+    final now = DateTime.now();
+    final btc = BtcContext.of(closedCandles(
+        await api.klines('BTCUSDT', '1h', limit: 260), const Duration(hours: 1), now));
+    if (btc == null) return LearnScan(null, const [], 0, 0, now);
+    final selected = _universe(await api.tickers24h(), topN, minQuoteVolume);
+    final signals = <LearnSignal>[];
+    final failed = await _pool<Ticker>(selected, (t) async {
+      final h1 = await api.klines(t.symbol, '1h', limit: 260);
+      final h4 = await api.klines(t.symbol, '4h', limit: 260);
+      signals.addAll(learnSignals(ticker: t, h1Raw: h1, h4Raw: h4, btc: btc, now: now));
+    });
+    return LearnScan(btc, signals, selected.length, failed, now);
   }
 }

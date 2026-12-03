@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../bot/paper_bot.dart';
 import '../format.dart';
+import '../learning.dart';
 
 class BotScreen extends StatelessWidget {
   final PaperBot bot;
@@ -17,6 +18,7 @@ class BotScreen extends StatelessWidget {
           padding: const EdgeInsets.only(bottom: 32),
           children: [
             _StatusCard(bot: bot),
+            if (isLearn(bot.settings) || learnTrades(bot.trades).isNotEmpty) _SelfLearnCard(bot: bot),
             const _BacktestCard(),
             _SummaryRow(bot: bot),
             _OpenPositions(bot: bot),
@@ -149,7 +151,13 @@ class _StatusCard extends StatelessWidget {
           Text(
             !bot.running
                 ? 'Press Start to begin a paper session.'
-                : (isTrend(bot.settings)
+                : (isLearn(bot.settings)
+                        ? 'Learning strategy: every 5 minutes checks the top ${bot.settings.topN} coins '
+                            'for 5 setups (bounces after a crash, oversold bounces, pullbacks, '
+                            'breakouts), in any market, also while BTC falls. It records the market at '
+                            'each entry and learns which conditions win. After $learnMinTrades trades it '
+                            'only takes the setups it expects to win (plus a few tests). '
+                        : isTrend(bot.settings)
                         ? 'Trend strategy: every 5 minutes checks the top ${bot.settings.topN} coins for '
                             'a 4-hour breakout on strong volume, only while BTC is in an uptrend. '
                             'Holds for hours or days with a trailing stop. '
@@ -189,6 +197,12 @@ class _StatusCard extends StatelessWidget {
     );
   }
 }
+
+String _learnTag(String learn, double chance) => switch (learn) {
+      'learning' => 'learning',
+      'explore' => 'test ${(chance * 100).round()}%',
+      _ => '${(chance * 100).round()}% win chance',
+    };
 
 String _held(Duration d) => d.inHours >= 24
     ? '${d.inDays}d ${d.inHours % 24}h'
@@ -236,14 +250,17 @@ class _OpenPositions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _Section(
-      title: 'Open trades (${bot.open.length}/${bot.settings.maxOpen})',
+      title: 'Open trades (${bot.open.length}/${maxOpenOf(bot.settings)})',
       trailing: bot.open.isEmpty
           ? null
           : TextButton(onPressed: bot.closeAll, child: const Text('Close all')),
       children: [
         if (bot.open.isEmpty)
           Text(
-              isTrend(bot.settings)
+              isLearn(bot.settings)
+                  ? 'No open trades. The bot buys when one of its setups shows up'
+                      '${bot.model == null ? '' : ' and the model expects it to win'}.'
+                  : isTrend(bot.settings)
                   ? 'No open trades. The bot buys a coin breaking out on the 4-hour chart while '
                       'BTC is in an uptrend.'
                   : 'No open trades. The bot buys when a coin reaches '
@@ -256,7 +273,9 @@ class _OpenPositions extends StatelessWidget {
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text(
-                      p.entry == 'Trend'
+                      p.learn.isNotEmpty
+                          ? '${p.base}  ·  ${p.entry}  ·  ${_learnTag(p.learn, p.chance)}'
+                          : p.entry == 'Trend'
                           ? '${p.base}  ·  Trend'
                           : '${p.base}  ·  ${p.entry.isEmpty ? 'score' : p.entry} ${p.score}',
                       style: const TextStyle(fontWeight: FontWeight.w600)),
@@ -331,7 +350,9 @@ class _TierCard extends StatelessWidget {
     final byEntry = statsByEntry(bot.trades);
     final tiers = statsByTier(bot.trades);
     final names = byEntry.isEmpty
-        ? (isTrend(bot.settings) ? const ['Trend'] : const ['LONG NOW', 'LONG', 'Pattern'])
+        ? (isLearn(bot.settings)
+            ? setupNames.values.toList()
+            : (isTrend(bot.settings) ? const ['Trend'] : const ['LONG NOW', 'LONG', 'Pattern']))
         : byEntry.keys.toList();
     final cols = [for (final n in names) byEntry[n] ?? BotStats.of(const [])];
     Widget cell(String text, {Color? color, bool bold = false, TextAlign align = TextAlign.end}) =>
@@ -397,7 +418,7 @@ class _TierCard extends StatelessWidget {
         ],
       ),
       const SizedBox(height: 8),
-      if (!isTrend(bot.settings) || tiers.longNow.trades + tiers.long.trades > 0)
+      if (isScalp(bot.settings) || tiers.longNow.trades + tiers.long.trades > 0)
         Text(verdict(), style: const TextStyle(color: Colors.white54, fontSize: 12)),
       if (isTrend(bot.settings))
         Text(
@@ -553,6 +574,68 @@ class _LearningCard extends StatelessWidget {
   }
 }
 
+class _SelfLearnCard extends StatelessWidget {
+  final PaperBot bot;
+  const _SelfLearnCard({required this.bot});
+
+  @override
+  Widget build(BuildContext context) {
+    final n = learnTrades(bot.trades).length;
+    final m = bot.model;
+    final by = statsByLearn(bot.trades);
+    const labels = {
+      'learning': 'Learning phase (took all)',
+      'approved': 'Approved by the model',
+      'explore': 'Rejected, tested anyway',
+    };
+    String line(BotStats s) => '${s.trades} trades · ${s.winRate.toStringAsFixed(0)}% wins · '
+        'avg ${fmtPct(s.avgPct)} · ${s.netUsd >= 0 ? '+' : '−'}\$${s.netUsd.abs().toStringAsFixed(2)}';
+    final ap = by['approved'], ex = by['explore'];
+    return _Section(title: 'Self-learning', children: [
+      if (m == null) ...[
+        Text('Learning: $n of $learnMinTrades closed trades. Until then it takes every setup to '
+            'collect data, so expect losses in this phase.',
+            style: const TextStyle(color: Colors.white70)),
+        const SizedBox(height: 6),
+        LinearProgressIndicator(value: (n / learnMinTrades).clamp(0, 1).toDouble()),
+      ] else
+        Text('Model ready: trained on ${m.trainedOn} trades. It now takes only setups with a win '
+            'chance of 50%+ and a positive expected result, and tests ${(learnExplore * 100).round()}% '
+            'of the rejected ones to keep checking itself. It retrains after every closed trade.',
+            style: const TextStyle(color: Colors.white70)),
+      const SizedBox(height: 10),
+      for (final e in by.entries)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(labels[e.key]!, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+            Text(line(e.value), style: TextStyle(fontSize: 13, color: changeColor(e.value.netUsd))),
+          ]),
+        ),
+      if (ap != null && ex != null && ap.trades >= 20 && ex.trades >= 10)
+        Text(
+          ap.avgPct > ex.avgPct
+              ? 'The model is working: approved trades do better than rejected ones.'
+              : 'Not working yet: approved trades do no better than rejected ones.',
+          style: TextStyle(fontSize: 12, color: ap.avgPct > ex.avgPct ? upColor : const Color(0xFFFFB300)),
+        ),
+      if (m != null) ...[
+        const SizedBox(height: 8),
+        const Text('What it learned', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+        for (final l in m.lessons())
+          Text('• $l', style: const TextStyle(fontSize: 13, color: Colors.white70)),
+      ],
+      const SizedBox(height: 8),
+      const Text(
+        'In the backtest (6 months, 50 coins) learning lifted these setups from −0.24% to about '
+        'break-even per trade, and to +0.4% on trades while BTC was falling, but only after it had '
+        'enough trades. It picks the better trades; it cannot promise profit.',
+        style: TextStyle(color: Colors.white38, fontSize: 11),
+      ),
+    ]);
+  }
+}
+
 class _SettingsCard extends StatelessWidget {
   final PaperBot bot;
   const _SettingsCard({required this.bot});
@@ -587,10 +670,18 @@ class _SettingsCard extends StatelessWidget {
         value: s.autoStart,
         onChanged: (v) => bot.updateSettings((x) => x.autoStart = v),
       ),
-      pick<String>('Strategy', s.strategy, const ['trend', 'scalp'],
-          (v) => v == 'trend' ? 'Trend 4h (tested best)' : 'Scalp 5m (tested: loses)',
+      pick<String>('Strategy', s.strategy, const ['learn', 'trend', 'scalp'],
+          (v) => const {
+                'learn': 'Self-learning (all markets)',
+                'trend': 'Trend 4h (tested best)',
+                'scalp': 'Scalp 5m (tested: loses)',
+              }[v]!,
           (v) => s.strategy = v),
-      if (!isTrend(s)) ...[
+      if (isLearn(s))
+        const Text(
+            'Self-learning holds up to $learnMaxOpen paper trades at once, so it collects data faster.',
+            style: TextStyle(color: Colors.white38, fontSize: 11)),
+      if (isScalp(s)) ...[
       pick<bool>('Enter on', s.enterOnLong, [false, true],
           (v) => v ? 'LONG and above' : 'LONG NOW only', (v) => s.enterOnLong = v),
       SwitchListTile(
@@ -615,7 +706,7 @@ class _SettingsCard extends StatelessWidget {
       pick<int>('Max open trades', s.maxOpen, [1, 2, 3, 5], (v) => '$v', (v) => s.maxOpen = v),
       pick<double>('Daily loss limit', s.dailyLossLimit, limits, (v) => '\$${v.toStringAsFixed(0)}',
           (v) => s.dailyLossLimit = v),
-      if (!isTrend(s))
+      if (isScalp(s))
         pick<int>('Close trade after', s.timeLimitMin, [30, 60, 120], (v) => '$v min',
             (v) => s.timeLimitMin = v),
       pick<int>('Coins to scan', s.topN, [30, 50, 80, 120], (v) => 'top $v', (v) => s.topN = v),
@@ -645,7 +736,7 @@ class _Journal extends StatelessWidget {
                 Text('${t.base} · ${t.reason}', style: const TextStyle(fontSize: 13)),
                 Text(
                   '${_hm(t.entryTime)} → ${_hm(t.exitTime)} · ${_held(t.duration)} · '
-                  '${t.tier == 'Trend' ? 'Trend' : '${t.tier} ${t.score}'}',
+                  '${t.learn.isNotEmpty ? '${t.tier} · ${_learnTag(t.learn, t.chance)}' : t.tier == 'Trend' ? 'Trend' : '${t.tier} ${t.score}'}',
                   style: const TextStyle(color: Colors.white38, fontSize: 11),
                 ),
                 if (t.patterns.isNotEmpty)
